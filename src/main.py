@@ -4,6 +4,7 @@ import sys
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 
 from handlers.admin import router as admin_router
@@ -16,7 +17,8 @@ logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 async def main() -> None:
     dp = Dispatcher()
     bot = Bot(
-        token=settings.bot_token,
+        token=settings.bot_token.get_secret_value(),
+        session=AiohttpSession(timeout=180),
         default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2),
     )
     dp.include_router(admin_router)

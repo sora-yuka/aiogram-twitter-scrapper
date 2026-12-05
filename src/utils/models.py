@@ -41,4 +41,4 @@ class PostSchema(BaseModel):
         name = markdown_decoration.quote(self.user_name)
         handle = markdown_decoration.quote(f"@{self.screen_name}")
         url = _escape_url(str(self.post_url))
-        return f"Published by {name} [@{handle}]({url})"
+        return f"Published by {name} [{handle}]({url})"

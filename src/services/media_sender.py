@@ -1,20 +1,38 @@
 import asyncio
+import logging
 from collections import defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from math import ceil
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import urlparse
 
+import aiohttp
 from aiogram import Bot, types
 from aiogram.enums import ChatAction
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.utils.chat_action import ChatActionSender
 from aiogram.utils.media_group import MediaGroupBuilder
 
+from services.downloader import download_video
 from services.post_client import get_file_size
 from utils.config import settings
 from utils.models import MediaSchema, MediaType, PostSchema
+
+log = logging.getLogger(__name__)
+
+_URL_FETCH_ERRORS = (
+    "failed to get HTTP URL content",
+    "wrong file identifier",
+    "wrong type of the web page content",
+    "WEBPAGE_CURL_FAILED",
+    "WEBPAGE_MEDIA_EMPTY",
+)
+
+UPLOAD_TIMEOUT = 600
+DEFAULT_TIMEOUT = 60
 
 VIDEO_SIZE_LIMIT = 20_000_000
 DOCUMENT_SIZE_LIMIT = 50_000_000
@@ -64,9 +82,27 @@ def _chunks(items: list[MediaSchema]) -> list[list[MediaSchema]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _as_file(url: str) -> types.URLInputFile:
+    return types.URLInputFile(url, filename=_filename(url))
+
+
+def _is_url_fetch_error(err: TelegramBadRequest) -> bool:
+    return any(msg in str(err) for msg in _URL_FETCH_ERRORS)
+
+
+async def _send_with_fallback(send, url: str) -> Any:
+    try:
+        return await send(url, DEFAULT_TIMEOUT)
+    except TelegramBadRequest as err:
+        if not _is_url_fetch_error(err):
+            raise
+        log.warning("Telegram couldn't fetch %s, uploading directly", url)
+        return await send(_as_file(url), UPLOAD_TIMEOUT)
+
+
 @asynccontextmanager
 async def _status(message: types.Message, text: str) -> AsyncGenerator[None]:
-    status = await message.reply(text)
+    status = await message.reply(text, parse_mode=None)
     try:
         yield
     finally:
@@ -79,47 +115,99 @@ async def _send_video(d: Delivery, url: str) -> bool:
 
     if size is None or size <= VIDEO_SIZE_LIMIT:
         async with _status(d.message, "Preparing for sending, please wait..."):
-            await d.bot.send_video(chat_id=chat_id, video=url, caption=d.caption)
+            await _send_with_fallback(
+                lambda m, t: d.bot.send_video(
+                    chat_id=chat_id, video=m, caption=d.caption, request_timeout=t
+                ),
+                url,
+            )
         return True
 
     if size <= DOCUMENT_SIZE_LIMIT:
         async with _status(
             d.message, "File bigger than expected, please wait a bit longer..."
         ):
-            document = types.URLInputFile(url=url, filename=_filename(url))
             await d.bot.send_document(
-                chat_id=chat_id, document=document, caption=d.caption
+                chat_id=chat_id,
+                document=_as_file(url),
+                caption=d.caption,
+                request_timeout=UPLOAD_TIMEOUT,
             )
         return True
 
-    await d.message.reply(f"Video is too large, use direct link:\n{url}")
+    await _save_locally(d, url)
     return False
+
+
+async def _save_locally(d: Delivery, url: str) -> bool:
+    try:
+        async with _status(d.message, "Video is too large, saving it locally"):
+            path = await download_video(url)
+    except aiohttp.ClientError, TimeoutError, OSError:
+        log.exception("Failed to save %s locally", url)
+        await d.message.reply(
+            f"Video is too large and saving failed, use direct link:\n{url}",
+            parse_mode=None,
+        )
+        return False
+
+    await d.message.reply(
+        f"Video is too large for Telegram, saved to\n{path}", parse_mode=None
+    )
+
+    return True
 
 
 async def _send_single(d: Delivery, media: MediaSchema) -> bool:
     url = str(media.url)
     if media.type is MediaType.PHOTO:
-        await d.bot.send_photo(
-            chat_id=d.chat_id(media.type), photo=url, caption=d.caption
+        await _send_with_fallback(
+            lambda m, t: d.bot.send_photo(
+                chat_id=d.chat_id(media.type),
+                photo=m,
+                caption=d.caption,
+                request_timeout=t,
+            ),
+            url,
         )
         return True
     elif media.type is MediaType.VIDEO:
-        await _send_video(d, url)
+        return await _send_video(d, url)
     return False
+
+
+def _build_group(chunk: list[MediaSchema], caption: str | None, wrap: Any):
+    builder = MediaGroupBuilder(caption=caption)
+
+    for media in chunk:
+        src = wrap(str(media.url))
+        if media.type is MediaType.PHOTO:
+            builder.add_photo(media=src)
+        elif media.type is MediaType.VIDEO:
+            builder.add_video(media=src)
+    return builder.build()
 
 
 async def _send_group(d: Delivery, items: list[MediaSchema]) -> None:
     chat_id = d.chat_id(items[0].type)
+    as_file = lambda u: types.URLInputFile(u, filename=_filename(u))
 
     for index, chunk in enumerate(_chunks(items)):
-        builder = MediaGroupBuilder(caption=d.caption if index == 0 else None)
-        for media in chunk:
-            if media.type is MediaType.PHOTO:
-                builder.add_photo(media=str(media.url))
-            elif media.type is MediaType.VIDEO:
-                builder.add_video(media=str(media.url))
-
-        await d.bot.send_media_group(chat_id=chat_id, media=builder.build())  # type: ignore
+        caption = d.caption if index == 0 else None
+        try:
+            await d.bot.send_media_group(
+                chat_id=chat_id,
+                media=_build_group(chunk, caption, str),  # type: ignore
+            )
+        except TelegramBadRequest as err:
+            if not _is_url_fetch_error(err):
+                raise
+            log.warning("Telegram couldn't fetch album media, uploading directly")
+            await d.bot.send_media_group(
+                chat_id=chat_id,
+                media=_build_group(chunk, caption, as_file),  # type: ignore
+                request_timeout=UPLOAD_TIMEOUT,
+            )
 
 
 async def _split_oversized(
@@ -158,10 +246,14 @@ async def _send_gifs(d: Delivery, gifs: list[MediaSchema]) -> bool:
     chat_id = d.chat_id(MediaType.GIF)
     last = len(gifs) - 1
     for i, gif in enumerate(gifs):
-        await d.bot.send_animation(
-            chat_id=chat_id,
-            animation=str(gif.url),
-            caption=d.caption if i == last else None,
+        await _send_with_fallback(
+            lambda m, t, idx=i: d.bot.send_animation(
+                chat_id=chat_id,
+                animation=m,
+                caption=d.caption if idx == last else None,
+                request_timeout=t,
+            ),
+            str(gif.url),
         )
     return True
 
@@ -183,7 +275,7 @@ async def send_response(message: types.Message, post: PostSchema) -> bool:
         return False
 
     if not post.media_extended:
-        await message.reply("Post has no media")
+        await message.reply("Post has no media", parse_mode=None)
         return False
 
     delivery = Delivery(message, message.bot, post.caption)
