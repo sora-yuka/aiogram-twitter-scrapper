@@ -11,7 +11,7 @@ from utils.models import PostSchema
 
 log = logging.getLogger(__name__)
 
-LINK_PATTERN = r"https?://(?:www\.)?(?:twitter|x)\.com/\+S"
+LINK_PATTERN = r"https?://(?:www\.)?(?:twitter|x)\.com/\S+"
 
 
 async def process_message(message: types.Message, link: str, *, publish: bool) -> None:
@@ -31,7 +31,7 @@ async def process_message(message: types.Message, link: str, *, publish: bool) -
         return
     except Exception:
         log.exception("Failed to process %s", link)
-        detail = f" {post.media_extended!s}"[500] if publish and post else ""
+        detail = f" {post.media_extended!s}"[:500] if publish and post else ""
         await message.reply(f"Something went wrong. {detail}", parse_mode=None)
         return
 
