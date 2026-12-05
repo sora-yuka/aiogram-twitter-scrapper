@@ -8,7 +8,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 
 from handlers.admin import router as admin_router
-from handlers.direct import router as direct_router
+from handlers.user import router as direct_router
 from utils.config import settings
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout)

@@ -58,9 +58,12 @@ class Delivery:
     message: types.Message
     bot: Bot
     caption: str
+    publish: bool = False
 
     def chat_id(self, media_type: MediaType) -> int | str:
-        return CHANNEL_BY_TYPE.get(media_type) or self.message.chat.id
+        if self.publish:
+            return CHANNEL_BY_TYPE.get(media_type) or self.message.chat.id
+        return self.message.chat.id
 
 
 def categorize_media(
@@ -135,7 +138,12 @@ async def _send_video(d: Delivery, url: str) -> bool:
             )
         return True
 
-    await _save_locally(d, url)
+    if d.publish:
+        await _save_locally(d, url)
+    else:
+        await d.message.reply(
+            f"Video is too large, use direct link:\n{url}", parse_mode=None
+        )
     return False
 
 
@@ -270,7 +278,9 @@ async def _send_with_action(
             return await _send_batch(d, items)
 
 
-async def send_response(message: types.Message, post: PostSchema) -> bool:
+async def send_response(
+    message: types.Message, post: PostSchema, *, publish: bool = False
+) -> bool:
     if not message.bot:
         return False
 
@@ -278,7 +288,7 @@ async def send_response(message: types.Message, post: PostSchema) -> bool:
         await message.reply("Post has no media", parse_mode=None)
         return False
 
-    delivery = Delivery(message, message.bot, post.caption)
+    delivery = Delivery(message, message.bot, post.caption, publish)
     categorized = categorize_media(post.media_extended)
 
     for media_type in PRIORITY:

@@ -20,7 +20,9 @@ class Settings(BaseSettings):
     def _expand_download_dir(cls, value: Path) -> Path:
         return value.expanduser().resolve()
 
-    model_config = SettingsConfigDict(case_sensitive=False, frozenset=True)
+    model_config = SettingsConfigDict(
+        case_sensitive=False, frozenset=False, extra="ignore"
+    )
 
 
 settings = Settings()
