@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Any
 
 from aiogram.utils.text_decorations import markdown_decoration
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
@@ -11,17 +11,46 @@ class MediaType(StrEnum):
     GIF = "gif"
 
 
+class MediaSize(BaseModel):
+    height: int | None = None
+    width: int | None = None
+
+
 class MediaSchema(BaseModel):
     type: MediaType
     url: HttpUrl
+    size: MediaSize | None = None
+    duration_millis: float | None = None
 
     model_config = ConfigDict(frozen=True)
 
+    @field_validator("size", "duration_millis", mode="wrap")
+    @classmethod
+    def _lenient(cls, value, handler) -> Any | None:
+        try:
+            return handler(value)
+        except ValueError:
+            return None
+
+    @property
+    def width(self) -> int | None:
+        return self.size.width if self.size else None
+
+    @property
+    def height(self) -> int | None:
+        return self.size.height if self.size else None
+
+    @property
+    def duration(self) -> int | None:
+        if not self.duration_millis:
+            return None
+        return round(self.duration_millis / 1000) or None
+
     @field_validator("type", mode="before")
     @classmethod
-    def normalize_type(cls, v: str) -> str:
-        v = v.lower()
-        return MediaType.PHOTO if v == "image" else v
+    def normalize_type(cls, value: str) -> str:
+        value = value.lower()
+        return MediaType.PHOTO if value == "image" else value
 
 
 def _escape_url(url: str) -> str:

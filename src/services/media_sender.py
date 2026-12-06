@@ -31,11 +31,13 @@ _URL_FETCH_ERRORS = (
     "WEBPAGE_MEDIA_EMPTY",
 )
 
-UPLOAD_TIMEOUT = 600
+LOCAL_API = settings.bot_api_url
+
+UPLOAD_TIMEOUT = 1800 if LOCAL_API else 600
 DEFAULT_TIMEOUT = 60
 
 VIDEO_SIZE_LIMIT = 20_000_000
-DOCUMENT_SIZE_LIMIT = 50_000_000
+UPLOAD_SIZE_LIMIT = 2_000_000_000 if LOCAL_API else 50_000_000
 MAX_GROUP_SIZE = 10
 
 CHANNEL_BY_TYPE: dict[MediaType, int | str | None] = {
@@ -112,7 +114,17 @@ async def _status(message: types.Message, text: str) -> AsyncGenerator[None]:
         await status.delete()
 
 
-async def _send_video(d: Delivery, url: str) -> bool:
+def _video_meta(media: MediaSchema) -> dict[str, Any]:
+    meta = {}
+    if media.width and media.height:
+        meta["width"], meta["height"] = media.width, media.height
+    if media.duration:
+        meta["duration"] = media.duration
+    return meta
+
+
+async def _send_video(d: Delivery, media: MediaSchema) -> bool:
+    url = str(media.url)
     chat_id = d.chat_id(MediaType.VIDEO)
     size = await get_file_size(url)
 
@@ -120,13 +132,17 @@ async def _send_video(d: Delivery, url: str) -> bool:
         async with _status(d.message, "Preparing for sending, please wait..."):
             await _send_with_fallback(
                 lambda m, t: d.bot.send_video(
-                    chat_id=chat_id, video=m, caption=d.caption, request_timeout=t
+                    chat_id=chat_id,
+                    video=m,
+                    caption=d.caption,
+                    request_timeout=t,
+                    **_video_meta(media),
                 ),
                 url,
             )
         return True
 
-    if size <= DOCUMENT_SIZE_LIMIT:
+    if size <= UPLOAD_SIZE_LIMIT:
         async with _status(
             d.message, "File bigger than expected, please wait a bit longer..."
         ):
@@ -135,6 +151,7 @@ async def _send_video(d: Delivery, url: str) -> bool:
                 document=_as_file(url),
                 caption=d.caption,
                 request_timeout=UPLOAD_TIMEOUT,
+                **_video_meta(media),
             )
         return True
 
@@ -180,7 +197,7 @@ async def _send_single(d: Delivery, media: MediaSchema) -> bool:
         )
         return True
     elif media.type is MediaType.VIDEO:
-        return await _send_video(d, url)
+        return await _send_video(d, media)
     return False
 
 
@@ -237,7 +254,7 @@ async def _send_batch(d: Delivery, items: list[MediaSchema]) -> bool:
     if items[0].type is MediaType.VIDEO:
         items, oversized = await _split_oversized(items)
         for media in oversized:
-            sent = await _send_video(d, str(media.url))
+            sent = await _send_video(d, media)
             all_sent = all_sent and sent
         if not items:
             return all_sent
